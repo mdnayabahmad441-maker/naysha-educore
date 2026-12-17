@@ -1,7 +1,10 @@
 import { supabaseAdmin } from "@/lib/supabase-admin"
+import { WHATSAPP_CLOUD_API_VERSION, WHATSAPP_GRAPH_API_BASE } from "@/lib/whatsapp-meta-version"
+import { selectWhatsAppSender } from "@/lib/whatsapp-sender-selection"
+import { verifyWhatsAppConnection } from "@/lib/whatsapp-meta-onboarding"
 
-const META_API_VERSION = "v19.0"
-const META_API_BASE = `https://graph.facebook.com/${META_API_VERSION}`
+const META_API_VERSION = WHATSAPP_CLOUD_API_VERSION
+const META_API_BASE = WHATSAPP_GRAPH_API_BASE
 
 // ── Config resolution ──────────────────────────────────────────────────────────
 // A school's own WhatsApp credentials always take priority. Schools that have
@@ -15,24 +18,23 @@ type MetaConfig = {
 }
 
 async function getMetaConfig(schoolId?: string): Promise<MetaConfig | null> {
+  let schoolConfig: { school_id?: string; access_token?: string | null; phone_number_id?: string | null; phone_number?: string | null; status?: string | null } | null = null
   if (schoolId) {
     const { data } = await supabaseAdmin
       .from("school_whatsapp")
-      .select("access_token, phone_number_id, phone_number")
+      .select("school_id, access_token, phone_number_id, phone_number, business_account_id, status")
       .eq("school_id", schoolId)
       .maybeSingle()
-
-    // Only use the school's token if it has been verified with Meta (phone_number is populated)
-    if (data?.access_token && data?.phone_number_id && data?.phone_number && !data.phone_number.startsWith("ID:")) {
-      return { token: data.access_token.trim(), phoneNumberId: data.phone_number_id.trim(), source: "school" }
-    }
+    if (
+      data?.status === "connected" && data.access_token && data.phone_number_id && data.business_account_id &&
+      await verifyWhatsAppConnection(WHATSAPP_GRAPH_API_BASE, process.env.META_APP_ID || "", process.env.META_APP_SECRET || "", data.business_account_id, data.phone_number_id, data.access_token)
+    ) schoolConfig = data
   }
 
-  const token = process.env.META_WHATSAPP_TOKEN
-  const phoneNumberId = process.env.META_PHONE_NUMBER_ID
-  if (token && phoneNumberId) return { token: token.trim(), phoneNumberId: phoneNumberId.trim(), source: "central" }
-
-  return null
+  return selectWhatsAppSender(schoolId, schoolConfig, {
+    token: process.env.META_WHATSAPP_TOKEN,
+    phoneNumberId: process.env.META_PHONE_NUMBER_ID,
+  })
 }
 
 // ── Status check ───────────────────────────────────────────────────────────────
@@ -41,17 +43,21 @@ export async function getWhatsAppCloudStatus(schoolId?: string) {
   if (schoolId) {
     const { data } = await supabaseAdmin
       .from("school_whatsapp")
-      .select("access_token, phone_number_id, phone_number, display_name, created_at, business_account_id")
+      .select("access_token, phone_number_id, phone_number, display_name, created_at, business_account_id, status")
       .eq("school_id", schoolId)
       .maybeSingle()
 
     if (data?.access_token && data?.phone_number_id) {
-      const isFullyVerified = Boolean(data.phone_number && !data.phone_number.startsWith("ID:"))
+      const isFullyVerified = data.status === "connected" && Boolean(data.phone_number && !data.phone_number.startsWith("ID:")) && Boolean(
+        data.business_account_id && data.access_token && process.env.META_APP_ID && process.env.META_APP_SECRET &&
+        await verifyWhatsAppConnection(WHATSAPP_GRAPH_API_BASE, process.env.META_APP_ID, process.env.META_APP_SECRET, data.business_account_id, data.phone_number_id, data.access_token)
+      )
       return {
         configured: isFullyVerified,
         missing: isFullyVerified ? [] : ["WHATSAPP_PERMISSION_VERIFICATION_REQUIRED"],
         source: "school" as const,
-        connectionStatus: isFullyVerified ? "connected" : "authorization_required",
+        connectionStatus: isFullyVerified ? "connected" : "connection_error",
+        fallbackActive: Boolean(process.env.META_WHATSAPP_TOKEN && process.env.META_PHONE_NUMBER_ID),
         phoneNumberId: data.phone_number_id,
         phoneNumber: data.phone_number ?? null,
         displayName: data.display_name ?? null,
@@ -89,7 +95,7 @@ export async function getWhatsAppCloudStatus(schoolId?: string) {
     configured: false,
     missing: ["SCHOOL_WHATSAPP_CONNECTION", "META_WHATSAPP_TOKEN", "META_PHONE_NUMBER_ID"],
     source: "central" as const,
-    connectionStatus: "disconnected",
+    connectionStatus: "not_connected",
     phoneNumberId: null,
     phoneNumber: null,
     displayName: null,
@@ -170,14 +176,15 @@ export async function sendWhatsAppTemplateMessage({
   })
 
   const data = await response.json()
-  console.log(`[Meta WhatsApp][${config.source}] response:`, JSON.stringify(data))
 
   if (!response.ok) {
     const errObj = data?.error || {}
-    const msg = errObj.message || data?.message || "Meta WhatsApp API request failed"
-    const code = errObj.code ? `(#${errObj.code}) ` : ""
-    throw new Error(`${code}${msg}`)
+    const code = errObj.code ? ` (Meta error ${String(errObj.code).slice(0, 12)})` : ""
+    console.warn(`[Meta WhatsApp][${config.source}] send rejected with HTTP ${response.status}${code}`)
+    throw new Error(`Meta rejected this WhatsApp message${code}. Check the approved template and sender permissions.`)
   }
+
+  if (!data?.messages?.[0]?.id) throw new Error("Meta did not confirm a WhatsApp message ID.")
 
   return { to, messageId: data?.messages?.[0]?.id ?? null, source: config.source }
 }

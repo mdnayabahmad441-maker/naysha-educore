@@ -7,12 +7,16 @@ export async function GET(request: NextRequest) {
   if ("response" in auth) return auth.response
 
   const schoolId = auth.profile.schoolId ?? undefined
+  const requestedSchoolId = request.nextUrl.searchParams.get("schoolId") || request.nextUrl.searchParams.get("school_id")
+  if (requestedSchoolId && (!schoolId || requestedSchoolId !== schoolId)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+  }
   const status = await getWhatsAppCloudStatus(schoolId)
 
   if (!status.configured) {
     return NextResponse.json({
       connected: false,
-      fallbackActive: false,
+      fallbackActive: Boolean(status.fallbackActive),
       source: status.source,
       connectionStatus: status.connectionStatus,
       phoneNumberId: status.phoneNumberId,

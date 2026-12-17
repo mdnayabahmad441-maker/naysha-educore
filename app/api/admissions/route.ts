@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase-admin"
 import { requireAdminProfile } from "@/lib/api-auth"
-import { getBaseUrl, getInternalApiHeaders } from "@/lib/internal-api"
+import { getBaseUrl, postInternalWhatsApp } from "@/lib/internal-api"
 import { sanitizeDatabaseError } from "@/lib/security"
 
 export async function GET(req: Request) {
@@ -138,22 +138,18 @@ export async function POST(req: Request) {
 
       const message = `*Admission Confirmed* ✅\n\n${greeting}\n\n*${data.student_name}* has been successfully admitted to *${school?.name || "our school"}*.\n\n📋 *Admission No:* ${data.admission_number}\n🏫 *Class:* ${classLine}${yearLine}\n${data.entrance_test_score != null ? `\n✏️ *Entrance Score:* ${data.entrance_test_score}` : ""}${data.merit_rank != null ? `\n🏅 *Merit Rank:* ${data.merit_rank}` : ""}\n\nWelcome to our school family! Please visit the school office to complete the remaining formalities.\n\n— ${school?.name || "School Administration"}`
 
-      const waRes = await fetch(`${getBaseUrl(req)}/api/send-whatsapp`, {
-        method:  "POST",
-        headers: getInternalApiHeaders(),
-        body:    JSON.stringify({
+      const waResult = await postInternalWhatsApp(`${getBaseUrl(req)}/api/send-whatsapp`, {
           phone:    data.phone,
           message,
           schoolId,
-        }),
-      })
+      }, { service: "admissions", schoolId })
 
-      if (waRes.ok) {
+      if (waResult.success) {
         await supabaseAdmin
           .from("admissions")
           .update({ confirmation_sent_at: new Date().toISOString() })
           .eq("id", data.id)
-      }
+      } else console.warn("[admissions] WhatsApp confirmation not sent:", waResult.error)
     } catch (waErr) {
       // WhatsApp failure must not block the admission response
       console.warn("[admissions] WhatsApp notification failed:", waErr)

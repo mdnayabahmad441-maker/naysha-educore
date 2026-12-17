@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase-admin"
 import { getSchoolFromRequest } from "@/lib/schoolFromRequest"
-import { getBaseUrl, getInternalApiHeaders } from "@/lib/internal-api"
+import { getBaseUrl, postInternalWhatsApp } from "@/lib/internal-api"
 import { requireAdminProfile } from "@/lib/api-auth"
 import { consumeRateLimit, getClientIp, normalizeIndianPhone, sanitizeDatabaseError } from "@/lib/security"
 
@@ -148,21 +148,12 @@ export async function POST(req: Request) {
 
     const schoolName = school.name
     const baseUrl = getBaseUrl(req)
-    const internalHeaders = getInternalApiHeaders()
-
-    try {
-      await fetch(`${baseUrl}/api/send-whatsapp`, {
-        method: "POST",
-        headers: internalHeaders,
-        body: JSON.stringify({
+    const sendResult = await postInternalWhatsApp(`${baseUrl}/api/send-whatsapp`, {
           phone: phoneValidation.canonical,
           message: `${schoolName || "School"}: Thank you for your admission enquiry!\n\nWe received your enquiry for ${studentName} in ${classWanted}.\n\nOur team will contact you soon.`,
           schoolId: school.id,
-        }),
-      })
-    } catch (err) {
-      console.error("Welcome WhatsApp failed:", err)
-    }
+        }, { service: "admission-enquiry", schoolId: school.id })
+    if (!sendResult.success) console.warn("[admission-enquiry] Welcome WhatsApp not sent:", sendResult.error)
 
     return NextResponse.json({
       success: true,

@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
 import { requireAdminProfile } from "@/lib/api-auth"
 import { supabaseAdmin } from "@/lib/supabase-admin"
+import { WHATSAPP_GRAPH_API_BASE } from "@/lib/whatsapp-meta-version"
+import { isWhatsAppAppSubscribed, validateWhatsAppPermissions } from "@/lib/whatsapp-meta-onboarding"
 
-const API_VERSION = process.env.WHATSAPP_CLOUD_API_VERSION || "v23.0"
-const GRAPH = `https://graph.facebook.com/${API_VERSION}`
+const GRAPH = WHATSAPP_GRAPH_API_BASE
 
 export async function POST(request: NextRequest) {
   const auth = await requireAdminProfile(request)
@@ -29,10 +30,11 @@ export async function POST(request: NextRequest) {
 
   // ── Step 1: Inspect token scopes & granular_scopes (Server-Side Diagnostic) ─
   let grantedScopes: string[] = []
-  let granularTargets: Array<{ scope?: string; target_ids?: string[] }> = []
-  let tokenType: string | null = null
+  if (!appId || !appSecret) {
+    return NextResponse.json({ error: "Meta token verification is not configured on this server.", step: "server_configuration" }, { status: 503 })
+  }
 
-  if (appId && appSecret) {
+  {
     try {
       const debugUrl = new URL(`${GRAPH}/debug_token`)
       debugUrl.searchParams.set("input_token", data.access_token)
@@ -41,22 +43,11 @@ export async function POST(request: NextRequest) {
       const debugRes = await fetch(debugUrl, { cache: "no-store" })
       const debugData = await debugRes.json()
 
-      const flatScopes: string[] = debugData?.data?.scopes || []
-      const granular: Array<{ scope?: string; target_ids?: string[] }> = debugData?.data?.granular_scopes || []
-      const granularNames = granular.map((g) => g.scope || "").filter(Boolean)
-
-      grantedScopes = Array.from(new Set([...flatScopes, ...granularNames]))
-      granularTargets = granular
-      tokenType = debugData?.data?.type || null
-
-      console.log("[WhatsApp test] Token debug result:", {
-        isValid: debugData?.data?.is_valid,
-        tokenType,
-        grantedScopes,
-        granularTargets,
-      })
-    } catch (debugErr) {
-      console.warn("[WhatsApp test] debug_token warning:", debugErr)
+      const scopeResult = validateWhatsAppPermissions(debugData?.data || {}, data.business_account_id || undefined)
+      grantedScopes = [...(debugData?.data?.scopes || []), ...(debugData?.data?.granular_scopes || []).map((scope: { scope?: string }) => scope.scope || "")]
+      if (!scopeResult.valid) return NextResponse.json({ error: scopeResult.reason === "missing_permissions" ? "Required WhatsApp permissions are missing. Reconnect and approve both WhatsApp permissions." : "The Meta token is invalid, expired, or not authorized for this account. Reconnect this number.", step: scopeResult.reason }, { status: 400 })
+    } catch {
+      return NextResponse.json({ error: "Meta could not verify this authorization. Try again shortly.", step: "token_verification" }, { status: 502 })
     }
   }
 
@@ -83,7 +74,7 @@ export async function POST(request: NextRequest) {
         })
         return NextResponse.json(
           {
-            error: `Validation Step 2 (WABA Access) failed: Cannot access WhatsApp Business Account (${data.business_account_id}). Meta Error [Code ${err.code || "unknown"}]: ${err.message || "Access denied"}. Granted scopes: [${grantedScopes.join(", ") || "none"}].`,
+            error: "The saved authorization cannot access this WhatsApp Business Account. Reconnect or contact support.",
             step: "waba_access",
             metaCode: err.code,
             metaSubcode: err.error_subcode,
@@ -94,15 +85,18 @@ export async function POST(request: NextRequest) {
 
       verifiedWabaName = wabaResult.name || null
       console.log("[WhatsApp test] WABA verified successfully:", data.business_account_id, verifiedWabaName)
-    } catch (wabaErr) {
-      console.warn("[WhatsApp test] WABA check network warning:", wabaErr)
+    } catch {
+      return NextResponse.json({ error: "Meta could not verify access to the WhatsApp Business Account. Try again shortly.", step: "waba_verification" }, { status: 502 })
     }
+  }
+  if (!data.business_account_id || !await isWhatsAppAppSubscribed(GRAPH, data.business_account_id, appId, data.access_token)) {
+    return NextResponse.json({ error: "EduCore is not subscribed to this WhatsApp account's webhooks. Reconnect or contact support.", step: "webhook_subscription" }, { status: 409 })
   }
 
   // ── Step 3: Validate Phone Number Access ─────────────────────────────────────
   try {
     const phoneUrl = new URL(`${GRAPH}/${data.phone_number_id}`)
-    phoneUrl.searchParams.set("fields", "id,display_phone_number,verified_name,quality_rating")
+    phoneUrl.searchParams.set("fields", "id,status,platform_type,is_on_biz_app,display_phone_number,verified_name,quality_rating")
 
     console.log("[WhatsApp test] Step 3: verifying phone_number_id:", data.phone_number_id)
 
@@ -127,7 +121,7 @@ export async function POST(request: NextRequest) {
       if (err.error_subcode === 33 || /missing permissions|Unsupported get request/i.test(err.message || "")) {
         return NextResponse.json(
           {
-            error: `Validation Step 3 (Phone Access) failed: The stored token does not have permission to access WhatsApp Phone Number (${data.phone_number_id}). Meta Error [Code ${err.code}, Subcode ${err.error_subcode}]: ${err.message}. Granted scopes: [${grantedScopes.join(", ") || "none"}]. Please click Reconnect to authorize with WhatsApp permissions.`,
+            error: "The saved authorization cannot access this WhatsApp phone number. Reconnect or contact support.",
             step: "phone_access",
             metaCode: err.code,
             metaSubcode: err.error_subcode,
@@ -144,6 +138,10 @@ export async function POST(request: NextRequest) {
         },
         { status: 400 }
       )
+    }
+
+    if (phoneResult.status !== "CONNECTED" || phoneResult.platform_type !== "CLOUD_API") {
+      return NextResponse.json({ error: "Meta does not report this number as connected to WhatsApp Cloud API. Complete registration or reconnect.", step: "phone_registration" }, { status: 409 })
     }
 
     // ── Step 4: Refresh Display Data in Database ──────────────────────────────

@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase-admin"
-import { getBaseUrl, getInternalApiHeaders } from "@/lib/internal-api"
-import { ensureSameSchool, isInternalRequest, requireAdminProfile } from "@/lib/api-auth"
+import { getBaseUrl, postInternalWhatsApp } from "@/lib/internal-api"
+import { ensureSameSchool, requireAdminProfile } from "@/lib/api-auth"
+import { verifyAndConsumeInternalService, INTERNAL_SERVICE_HEADER } from "@/lib/internal-service-auth"
+import { internalNonceStore } from "@/lib/internal-nonce-store"
 import { requireNotificationEnabled } from "@/lib/notification-access"
 
 export async function POST(req: Request) {
@@ -14,14 +16,34 @@ export async function POST(req: Request) {
     }
 
     let adminSchoolId: string | null = null
-
-    if (!isInternalRequest(req)) {
+    if (req.headers.has(INTERNAL_SERVICE_HEADER)) {
+      const verified = await verifyAndConsumeInternalService(req, ["payment-retry"], {
+        store: internalNonceStore,
+        expectedRoute: "/api/notify",
+      })
+      if (!verified.ok) {
+        return NextResponse.json(
+          { error: verified.reason === "unavailable" ? "Internal authentication service unavailable." : "Unauthorized internal service." },
+          { status: verified.status },
+        )
+      }
+      adminSchoolId = verified.claims.schoolId
+    } else {
       const authResult = await requireAdminProfile(req)
       if ("response" in authResult) {
         return authResult.response
       }
 
       adminSchoolId = authResult.profile.schoolId
+    }
+
+    const requestedSchoolId = typeof body?.schoolId === "string"
+      ? body.schoolId.trim()
+      : typeof body?.school_id === "string"
+        ? body.school_id.trim()
+        : ""
+    if (requestedSchoolId && (!adminSchoolId || requestedSchoolId !== adminSchoolId)) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 })
     }
 
     const { data: payment } = await supabaseAdmin
@@ -34,7 +56,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Payment not found" }, { status: 404 })
     }
 
-    if (adminSchoolId && adminSchoolId !== payment.school_id) {
+    if (!adminSchoolId || adminSchoolId !== payment.school_id) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 })
     }
 
@@ -43,15 +65,22 @@ export async function POST(req: Request) {
 
     const { data: student } = await supabaseAdmin
       .from("students")
-      .select("id,name")
+      .select("id,name,school_id")
       .eq("id", payment.student_id)
+      .eq("school_id", payment.school_id)
       .single()
+    if (!student || student.school_id !== payment.school_id) {
+      return NextResponse.json({ error: "Payment student does not belong to this school." }, { status: 404 })
+    }
 
-    const { data: parent } = await supabaseAdmin
+    const { data: studentParents } = await supabaseAdmin
       .from("parents")
-      .select("name,email,phone")
+      .select("name,email,phone,school_id")
       .eq("student_id", payment.student_id)
-      .maybeSingle()
+    if (studentParents?.some((row: { school_id?: string | null }) => row.school_id !== payment.school_id)) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+    }
+    const parent = studentParents?.find((row: { school_id?: string | null }) => row.school_id === payment.school_id) || null
 
     const { data: school } = await supabaseAdmin
       .from("schools")
@@ -59,11 +88,14 @@ export async function POST(req: Request) {
       .eq("id", payment.school_id)
       .single()
 
-    const { data: enrollment } = await supabaseAdmin
+    const { data: enrollments } = await supabaseAdmin
       .from("student_enrollments")
       .select("roll_number, class_id, school_id")
       .eq("student_id", payment.student_id)
-      .maybeSingle()
+    if (enrollments?.some((row: { school_id?: string | null }) => row.school_id !== payment.school_id)) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+    }
+    const enrollment = enrollments?.find((row: { school_id?: string | null }) => row.school_id === payment.school_id) || null
 
     if (adminSchoolId) {
       const schoolMismatch = ensureSameSchool(
@@ -84,38 +116,35 @@ export async function POST(req: Request) {
 
       const { data: cls } = await supabaseAdmin
         .from("classes")
-        .select("name")
+        .select("name, school_id")
         .eq("id", enrollment.class_id)
+        .eq("school_id", payment.school_id)
         .single()
+      if (cls && cls.school_id !== payment.school_id) {
+        return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+      }
 
       className = cls?.name || "N/A"
     }
 
     const baseUrl = getBaseUrl(req)
     const receiptUrl = `${baseUrl}/receipt/${payment.id}`
-    const internalHeaders = getInternalApiHeaders()
-
     let whatsappStatus = "skipped"
     let whatsappError: string | null = null
 
     if (parent?.phone) {
       try {
         const whatsappMessage = `${school?.name || "School"}: Payment received for ${student?.name}. Class: ${className}. Roll: ${roll}. Amount: Rs.${payment.amount}. Receipt: ${receiptUrl}`
-        const res = await fetch(`${baseUrl}/api/send-whatsapp`, {
-          method: "POST",
-          headers: internalHeaders,
-          body: JSON.stringify({
+        const sendResult = await postInternalWhatsApp(`${baseUrl}/api/send-whatsapp`, {
             phone: parent.phone,
             message: whatsappMessage,
             templateName: "school_notice",
             variables: [whatsappMessage],
             schoolId: payment.school_id,   // use school's own WhatsApp number if connected
-          }),
-        })
-
-        const json = await res.json().catch(() => null)
-        whatsappStatus = res.ok && json?.success !== false ? "sent" : "failed"
-        whatsappError = whatsappStatus === "sent" ? null : json?.error || res.statusText
+        }, { service: "notifications", schoolId: payment.school_id })
+        whatsappStatus = sendResult.success ? "sent" : "failed"
+        whatsappError = sendResult.error
+        if (!sendResult.success) console.warn("[notify] Payment WhatsApp notification not sent:", sendResult.error)
       } catch (err) {
         console.error("WhatsApp error:", err)
         whatsappStatus = "error"
@@ -138,6 +167,8 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       success: true,
+      paymentOperationStatus: "completed",
+      notificationStatus: whatsappStatus === "sent" ? "sent" : whatsappStatus === "skipped" ? "skipped" : "failed",
       whatsappStatus,
       whatsappError,
     })

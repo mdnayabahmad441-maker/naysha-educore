@@ -173,12 +173,3 @@ export function ensureSameSchool(profile: AuthorizedProfile, schoolId: string | 
 
   return null
 }
-
-export function isInternalRequest(request: Request) {
-  const internalHeader = request.headers.get("x-internal-service-key")
-  return Boolean(
-    internalHeader &&
-    process.env.SUPABASE_SERVICE_ROLE_KEY &&
-    internalHeader === process.env.SUPABASE_SERVICE_ROLE_KEY
-  )
-}

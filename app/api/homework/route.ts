@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase-admin"
 import { requireAuthorizedProfile } from "@/lib/api-auth"
-import { getBaseUrl, getInternalApiHeaders } from "@/lib/internal-api"
+import { getBaseUrl, postInternalWhatsApp } from "@/lib/internal-api"
 import { sanitizeDatabaseError } from "@/lib/security"
 
 export async function GET(req: Request) {
@@ -113,6 +113,7 @@ async function notifyClassParents(
       .from("parents")
       .select("phone, name")
       .in("student_id", studentIds)
+      .eq("school_id", schoolId)
 
     if (!parents?.length) return
 
@@ -124,7 +125,6 @@ async function notifyClassParents(
     const message = `📚 *${schoolName} — Homework Assigned*\n\nSubject: ${hw.subject}\nTitle: ${hw.title}\nDue Date: ${dueFormatted}${teacherLine}${questionsNote}\n\nPlease ensure your child completes it on time.`
 
     const baseUrl        = getBaseUrl(req)
-    const internalHeaders = getInternalApiHeaders()
 
     // Deduplicate phones and send
     const seen = new Set<string>()
@@ -133,12 +133,9 @@ async function notifyClassParents(
       if (!phone || seen.has(phone)) continue
       seen.add(phone)
       try {
-        await fetch(`${baseUrl}/api/send-whatsapp`, {
-          method:  "POST",
-          headers: internalHeaders,
-          body:    JSON.stringify({ phone, message, schoolId }),
-        })
-      } catch { /* ignore per-parent errors */ }
+        const sendResult = await postInternalWhatsApp(`${baseUrl}/api/send-whatsapp`, { phone, message, schoolId }, { service: "homework", schoolId })
+        if (!sendResult.success) console.warn("[homework] WhatsApp parent notification not sent:", sendResult.error)
+      } catch (error) { console.warn("[homework] WhatsApp parent notification failed:", error) }
     }
   } catch (e) {
     console.warn("[homework] WhatsApp notify error:", e)

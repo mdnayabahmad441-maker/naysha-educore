@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { requireAdminProfile } from "@/lib/api-auth"
+import { createSignupState } from "@/lib/whatsapp-onboarding-state"
+import { whatsappStateStore } from "@/lib/whatsapp-state-store"
 
 const STATE_COOKIE = "wa_embedded_signup"
 
@@ -13,9 +15,15 @@ export async function POST(request: NextRequest) {
   if (!schoolId) return NextResponse.json({ error: "No school is linked to this account." }, { status: 400 })
   if (!appId || !configId) return NextResponse.json({ error: "WhatsApp onboarding is not configured. Contact NaySha EduCore support." }, { status: 503 })
 
-  const response = NextResponse.json({ appId, configId })
-  response.cookies.set(STATE_COOKIE, JSON.stringify({ schoolId, nonce: crypto.randomUUID() }), {
-    httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", maxAge: 600, path: "/api/whatsapp",
-  })
-  return response
+  try {
+    const signupState = await createSignupState(whatsappStateStore, { userId: auth.profile.userId, schoolId })
+    const sdkVersion = process.env.NEXT_PUBLIC_META_SDK_VERSION?.trim() || "v23.0"
+    const response = NextResponse.json({ appId, configId, sdkVersion, state: signupState.state, connectionStatus: "onboarding" })
+    response.cookies.set(STATE_COOKIE, JSON.stringify({ state: signupState.state }), {
+      httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", maxAge: signupState.maxAge, path: "/api/whatsapp",
+    })
+    return response
+  } catch {
+    return NextResponse.json({ error: "Secure WhatsApp onboarding is temporarily unavailable. Please contact support." }, { status: 503 })
+  }
 }

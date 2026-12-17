@@ -144,7 +144,7 @@ export default function PaymentsPage(){
         return data?.error || res.statusText
       }
 
-      if (data?.whatsappStatus && data.whatsappStatus !== "sent") {
+      if (data?.notificationStatus !== "sent") {
         return data.whatsappError || `WhatsApp ${data.whatsappStatus}`
       }
 

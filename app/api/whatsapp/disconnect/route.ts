@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { requireAdminProfile } from "@/lib/api-auth"
 import { supabaseAdmin } from "@/lib/supabase-admin"
+import { deleteSchoolWhatsAppConnection } from "@/lib/whatsapp-tenant-db"
 
 export async function DELETE(request: NextRequest) {
   const auth = await requireAdminProfile(request)
@@ -11,10 +12,7 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "No school linked to your account." }, { status: 400 })
   }
 
-  const { error } = await supabaseAdmin
-    .from("school_whatsapp")
-    .delete()
-    .eq("school_id", schoolId)
+  const { error } = await deleteSchoolWhatsAppConnection(supabaseAdmin, schoolId)
 
   if (error) {
     console.error("[WhatsApp disconnect] DB error:", error.message)

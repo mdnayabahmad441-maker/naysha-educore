@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase-admin"
-import { getBaseUrl, getInternalApiHeaders } from "@/lib/internal-api"
+import { getBaseUrl, postInternalWhatsApp } from "@/lib/internal-api"
 import { requireAdminProfile } from "@/lib/api-auth"
 import { sanitizeDatabaseError } from "@/lib/security"
 
@@ -111,7 +111,6 @@ export async function POST(req: Request) {
     }
 
     const baseUrl = getBaseUrl(req)
-    const internalHeaders = getInternalApiHeaders()
     const loginUrl = `${baseUrl}/login`
 
     if (phone) {
@@ -121,15 +120,12 @@ export async function POST(req: Request) {
         .eq("id", schoolId)
         .maybeSingle()
 
-      await fetch(`${baseUrl}/api/send-whatsapp`, {
-        method: "POST",
-        headers: internalHeaders,
-        body: JSON.stringify({
+      const sendResult = await postInternalWhatsApp(`${baseUrl}/api/send-whatsapp`, {
           phone,
           message: `${schoolRow?.name || "School"}: Your teacher account is ready.\nLogin: ${loginUrl}\n\nUse your email. First-time? Set your password from the login screen.`,
           schoolId,
-        }),
-      })
+      }, { service: "teacher-creation", schoolId })
+      if (!sendResult.success) console.warn("[create-teacher] WhatsApp credentials notice not sent:", sendResult.error)
     }
 
     await supabaseAdmin.from("notifications").insert({

@@ -1,20 +1,23 @@
 import { NextResponse } from "next/server"
-import { isInternalRequest, requireAuthorizedProfile } from "@/lib/api-auth"
+import { requireAuthorizedProfile } from "@/lib/api-auth"
+import {
+  verifyAndConsumeInternalService,
+  INTERNAL_SERVICE_HEADER,
+  type InternalClaims,
+  type InternalService,
+} from "@/lib/internal-service-auth"
+import { internalNonceStore } from "@/lib/internal-nonce-store"
 import { getWhatsAppCloudStatus, sendWhatsAppCloudMessage, sendWhatsAppTemplateMessage } from "@/lib/whatsapp-cloud"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
 
 export async function GET(req: Request) {
-  let schoolId: string | undefined
-  if (!isInternalRequest(req)) {
-    const auth = await requireAuthorizedProfile(req, ["admin", "teacher"])
-    if ("response" in auth) return auth.response
-    schoolId = auth.profile.schoolId ?? undefined
-  }
-
+  const auth = await requireAuthorizedProfile(req, ["admin", "teacher"])
+  if ("response" in auth) return auth.response
   const url = new URL(req.url)
-  schoolId = schoolId || url.searchParams.get("schoolId") || undefined
+  const schoolId = auth.profile.schoolId ?? undefined
+  if (url.searchParams.has("schoolId") && url.searchParams.get("schoolId") !== schoolId) return NextResponse.json({ error: "Forbidden" }, { status: 403 })
   if (!schoolId) return NextResponse.json({ error: "School is required." }, { status: 400 })
 
   const status = await getWhatsAppCloudStatus(schoolId)
@@ -30,36 +33,46 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
+    const internalServices: InternalService[] = ["admission-enquiry", "admissions", "teacher-creation", "homework", "notifications"]
+    let internal: InternalClaims | null = null
     let authorizedSchoolId: string | undefined
-    if (!isInternalRequest(req)) {
+
+    if (req.headers.has(INTERNAL_SERVICE_HEADER)) {
+      const verified = await verifyAndConsumeInternalService(req, internalServices, {
+        store: internalNonceStore,
+        expectedRoute: "/api/send-whatsapp",
+      })
+      if (!verified.ok) {
+        return NextResponse.json(
+          { error: verified.reason === "unavailable" ? "Internal authentication service unavailable." : "Unauthorized internal service." },
+          { status: verified.status },
+        )
+      }
+      internal = verified.claims
+      authorizedSchoolId = internal.schoolId
+    } else {
       const auth = await requireAuthorizedProfile(req, ["admin", "teacher"])
       if ("response" in auth) return auth.response
       authorizedSchoolId = auth.profile.schoolId ?? undefined
     }
 
     const body = await req.json()
-    const phone      = String(body?.phone || body?.to || "").trim()
-    const message    = String(body?.message || "").trim()
-    const schoolId   = authorizedSchoolId || (body?.schoolId ? String(body.schoolId) : undefined)
+    const phone = String(body?.phone || body?.to || "").trim()
+    const message = String(body?.message || "").trim()
+    const requestedSchoolId = body?.schoolId ? String(body.schoolId).trim() : undefined
+
+    if (internal && requestedSchoolId !== internal.schoolId) {
+      return NextResponse.json({ error: "Forbidden tenant claim." }, { status: 403 })
+    }
+    if (requestedSchoolId && (!authorizedSchoolId || requestedSchoolId !== authorizedSchoolId)) {
+      return NextResponse.json({ error: "Forbidden tenant claim." }, { status: 403 })
+    }
+    const schoolId = authorizedSchoolId
 
     if (!phone || !message) {
       return NextResponse.json({ error: "Missing phone or message" }, { status: 400 })
     }
     if (!schoolId) return NextResponse.json({ error: "School is required to send WhatsApp messages." }, { status: 400 })
-
-    const status = await getWhatsAppCloudStatus(schoolId)
-    if (!status.configured) {
-      return NextResponse.json(
-        {
-          error: schoolId
-            ? "WhatsApp not connected for this school. Go to Settings → WhatsApp to connect your own number."
-            : `WhatsApp not configured. Missing: ${status.missing.join(", ")}`,
-        },
-        { status: 503 }
-      )
-    }
-
-    console.info(`[send-whatsapp] using ${status.source} sender for school ${schoolId}`)
 
     const variables    = Array.isArray(body?.variables) ? (body.variables as string[]).map(String) : null
     const templateName = String(body?.templateName || process.env.WHATSAPP_TEMPLATE_NAME || "school_notice").trim()
@@ -77,8 +90,10 @@ export async function POST(req: Request) {
       errMsg.includes("(#") ||
       errMsg.includes("template") ||
       errMsg.includes("Meta WhatsApp") ||
+      errMsg.includes("Meta rejected") ||
+      errMsg.includes("Meta did not confirm") ||
       errMsg.includes("OAuthException")
 
-    return NextResponse.json({ success: false, error: errMsg }, { status: isApiError ? 200 : 500 })
+    return NextResponse.json({ success: false, error: errMsg }, { status: isApiError ? 502 : 500 })
   }
 }

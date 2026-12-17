@@ -7,7 +7,8 @@ import { apiFetch } from "@/lib/api-client"
 declare global { interface Window { FB?: { init: (options: Record<string, unknown>) => void; login: (callback: (response: { authResponse?: { code?: string } }) => void, options: Record<string, unknown>) => void } } }
 
 type WaStatus = { connected: boolean; fallbackActive?: boolean; source?: "school" | "central"; connectionStatus?: string; phoneNumberId?: string | null; phoneNumber?: string | null; displayName?: string | null; businessAccountId?: string | null; connectedAt?: string | null; lastWebhookAt?: string | null; lastWebhookStatus?: string | null }
-type MetaSession = { wabaId?: string; phoneNumberId?: string }
+type MetaSession = { wabaId?: string; phoneNumberId?: string; signupEvent?: boolean }
+type PhoneOption = { id: string; display_phone_number?: string; verified_name?: string }
 
 function fmtDate(value?: string | null) { return value ? new Date(value).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "—" }
 
@@ -18,8 +19,17 @@ export default function WhatsAppConnect() {
   const [disconnecting, setDisconnecting] = useState(false)
   const [testing, setTesting] = useState(false)
   const [sdkReady, setSdkReady] = useState(false)
+  const [phoneOptions, setPhoneOptions] = useState<PhoneOption[]>([])
+  const [selectedPhoneId, setSelectedPhoneId] = useState("")
+  const [confirmedPhoneId, setConfirmedPhoneId] = useState("")
+  const [registrationRequired, setRegistrationRequired] = useState<boolean | null>(null)
+  const [registrationPin, setRegistrationPin] = useState("")
   const [toast, setToast] = useState<{ type: "success" | "error"; msg: string } | null>(null)
   const session = useRef<MetaSession>({})
+  const codeRef = useRef("")
+  const stateRef = useRef("")
+  const prepareConnectionRef = useRef<(code: string, metaSession: MetaSession) => Promise<void>>(async () => {})
+  const prepareStartedRef = useRef(false)
 
   const showToast = (type: "success" | "error", msg: string) => { setToast({ type, msg }); window.setTimeout(() => setToast(null), 7000) }
   const fetchStatus = async () => {
@@ -40,13 +50,23 @@ export default function WhatsAppConnect() {
       try {
         const data = typeof event.data === "string" ? JSON.parse(event.data) : event.data
         if (data?.type !== "WA_EMBEDDED_SIGNUP") return
-        if (data.event === "FINISH" || data.event === "FINISH_ONLY_WABA") {
-          session.current = { wabaId: data.data?.waba_id, phoneNumberId: data.data?.phone_number_id }
-          console.log("[WhatsApp Embedded Signup FINISH event]", session.current)
+        if (data.event === "FINISH" || data.event === "FINISH_ONLY_WABA" || data.event === "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING") {
+          const eventWabaIds = [...new Set([...(Array.isArray(data.data?.messaging_account_ids) ? data.data.messaging_account_ids : []), ...(typeof data.data?.waba_id === "string" ? [data.data.waba_id] : [])].filter((id: unknown): id is string => typeof id === "string" && id.length > 0))]
+          if (eventWabaIds.length > 1) {
+            setConnecting(false); setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null); codeRef.current = ""; session.current = {}; stateRef.current = ""; prepareStartedRef.current = false
+            showToast("error", "Meta returned multiple WhatsApp Business Accounts. Restart signup and choose exactly one account.")
+            return
+          }
+          session.current = {
+            wabaId: eventWabaIds[0],
+            phoneNumberId: data.data?.phone_number_id,
+            signupEvent: true,
+          }
+          if (codeRef.current) void prepareConnectionRef.current(codeRef.current, session.current)
         } else if (data.event === "CANCEL") {
-          setConnecting(false); showToast("error", "WhatsApp connection was cancelled.")
+          setConnecting(false); setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null); codeRef.current = ""; session.current = {}; stateRef.current = ""; prepareStartedRef.current = false; showToast("error", "WhatsApp connection was cancelled.")
         } else if (data.event === "ERROR") {
-          setConnecting(false); showToast("error", "Meta could not complete WhatsApp onboarding. Please try again.")
+          setConnecting(false); setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null); codeRef.current = ""; session.current = {}; stateRef.current = ""; prepareStartedRef.current = false; showToast("error", "Meta could not complete WhatsApp onboarding. Please try again.")
         }
       } catch { /* Ignore unrelated Facebook postMessage events. */ }
     }
@@ -54,36 +74,75 @@ export default function WhatsAppConnect() {
     return () => window.removeEventListener("message", listener)
   }, [])
 
-  async function completeConnection(code: string) {
+  async function prepareConnection(code: string, metaSession: MetaSession) {
+    if (prepareStartedRef.current) return
+    prepareStartedRef.current = true
     try {
-      const response = await apiFetch("/api/whatsapp/callback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, ...session.current }) })
+      const response = await apiFetch("/api/whatsapp/callback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "prepare", code, wabaId: metaSession.wabaId, phoneNumberId: metaSession.phoneNumberId, state: stateRef.current }) })
       const data = await response.json()
-      if (!response.ok) {
-        console.error("[WhatsApp completeConnection error]", data?.error)
-        throw new Error(data.error || "Connection failed")
-      }
+      if (!response.ok || !Array.isArray(data.phones) || data.phones.length === 0) throw new Error(data.error || "Meta did not return a selectable phone number.")
+      setPhoneOptions(data.phones)
+      setSelectedPhoneId(metaSession.phoneNumberId && data.phones.some((phone: PhoneOption) => phone.id === metaSession.phoneNumberId) ? metaSession.phoneNumberId : "")
+      setConfirmedPhoneId(""); setRegistrationRequired(null); setRegistrationPin(""); codeRef.current = ""; setConnecting(false)
+      showToast("success", "Select and confirm the school’s phone number to continue.")
+    } catch (error) {
+      showToast("error", error instanceof Error ? error.message : "Connection failed")
+      setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null); codeRef.current = ""; stateRef.current = ""; session.current = {}; prepareStartedRef.current = false
+    }
+  }
+  prepareConnectionRef.current = prepareConnection
+
+  async function completeConnection(pin: string) {
+    try {
+      const response = await apiFetch("/api/whatsapp/callback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "complete", state: stateRef.current, registrationPin: pin }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || "Connection failed")
       showToast("success", "WhatsApp connected successfully. This school’s number is now active.")
+      setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null); codeRef.current = ""; stateRef.current = ""; session.current = {}; prepareStartedRef.current = false
       await fetchStatus()
     } catch (error) {
-      console.error("[WhatsApp connection caught error]", error)
+      setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null); codeRef.current = ""; stateRef.current = ""; session.current = {}; prepareStartedRef.current = false
       showToast("error", error instanceof Error ? error.message : "Connection failed")
-    }
+    } finally { setConnecting(false) }
+  }
+
+  async function confirmPhoneSelection() {
+    if (!selectedPhoneId || confirmedPhoneId) return
+    setConnecting(true)
+    try {
+      const response = await apiFetch("/api/whatsapp/phone-selection", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ state: stateRef.current, phoneNumberId: selectedPhoneId }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || "Phone selection could not be confirmed")
+      setConfirmedPhoneId(data.phoneNumberId); setRegistrationRequired(Boolean(data.registrationRequired))
+      if (!data.registrationRequired) await completeConnection("")
+      else showToast("success", "Phone selection confirmed. Enter its six-digit Cloud API PIN to finish setup.")
+    } catch (error) { setRegistrationPin(""); showToast("error", error instanceof Error ? error.message : "Phone selection could not be confirmed") }
     finally { setConnecting(false) }
+  }
+
+  async function cancelPhoneSelection() {
+    const state = stateRef.current
+    setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null); codeRef.current = ""; session.current = {}; stateRef.current = ""; prepareStartedRef.current = false; setConnecting(false)
+    if (state) await apiFetch("/api/whatsapp/phone-selection", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel", state }) }).catch(() => undefined)
+    showToast("error", "WhatsApp phone selection was cancelled.")
   }
 
   async function startConnect() {
     if (!window.FB || !sdkReady) { showToast("error", "Meta onboarding is still loading. Please wait a moment and try again."); return }
-    setConnecting(true); session.current = {}
+    setConnecting(true); session.current = {}; codeRef.current = ""; prepareStartedRef.current = false
+    setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null)
     try {
       const response = await apiFetch("/api/whatsapp/connect", { method: "POST" }); const data = await response.json()
       if (!response.ok) throw new Error(data.error || "Could not start WhatsApp onboarding")
-      window.FB.init({ appId: data.appId, cookie: true, xfbml: false, version: "v23.0" })
+      stateRef.current = data.state
+      codeRef.current = ""
+      window.FB.init({ appId: data.appId, cookie: true, xfbml: false, version: data.sdkVersion || "v23.0" })
       const loginOptions = {
         config_id: data.configId,
         response_type: "code",
         override_default_response_type: true,
         auth_type: "rerequest",
-        extras: { setup: {} },
+        extras: { version: "v5" },
       }
       if (process.env.NODE_ENV !== "production") {
         console.info("[WhatsApp Embedded Signup] FB.login launch", {
@@ -95,19 +154,23 @@ export default function WhatsAppConnect() {
         })
       }
       window.FB.login((result) => {
-        console.log("[WhatsApp Embedded Signup] FB.login callback result:", result)
         const code = result.authResponse?.code
         if (!code) {
-          console.error("[WhatsApp Embedded Signup] No code returned in authResponse:", result)
-          setConnecting(false)
+          setConnecting(false); setRegistrationPin(""); setPhoneOptions([]); setSelectedPhoneId(""); setConfirmedPhoneId(""); setRegistrationRequired(null); codeRef.current = ""; session.current = {}; stateRef.current = ""; prepareStartedRef.current = false
           showToast("error", "WhatsApp connection was cancelled or not authorized.")
           return
         }
-        setTimeout(() => {
-          void completeConnection(code)
-        }, 300)
+        codeRef.current = code
+        if (session.current.signupEvent) void prepareConnectionRef.current(code, session.current)
       }, loginOptions)
     } catch (error) { setConnecting(false); showToast("error", error instanceof Error ? error.message : "Could not start WhatsApp onboarding") }
+  }
+
+  function submitRegistrationPin() {
+    if (!/^\d{6}$/.test(registrationPin)) { showToast("error", "The WhatsApp PIN must contain exactly six digits."); return }
+    if (!confirmedPhoneId || registrationRequired !== true) { showToast("error", "Confirm the intended phone number before registering it."); return }
+    setConnecting(true)
+    void completeConnection(registrationPin)
   }
 
   async function disconnect() {
@@ -138,6 +201,21 @@ export default function WhatsAppConnect() {
     <Script src="https://connect.facebook.net/en_US/sdk.js" strategy="afterInteractive" onLoad={() => setSdkReady(true)} onError={() => showToast("error", "Meta onboarding could not be loaded. Check your internet connection and try again.")} />
     <div><h2 className="text-2xl font-semibold text-white">WhatsApp Business</h2><p className="mt-1.5 text-sm leading-6 text-slate-400">Connect this school’s WhatsApp Business number. Its notifications will be sent only from the connected school number.</p></div>
     {toast && <div className={`rounded-2xl border px-4 py-3 text-sm ${toast.type === "success" ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-red-400/20 bg-red-400/10 text-red-200"}`}>{toast.msg}</div>}
+    {phoneOptions.length > 0 && <div className="space-y-3 rounded-2xl border border-amber-400/20 bg-amber-400/5 p-4">
+      <label htmlFor="wa-phone-selection" className="block text-sm font-medium text-slate-200">Select the exact phone number this school will connect</label>
+      <select id="wa-phone-selection" value={confirmedPhoneId || selectedPhoneId} disabled={connecting || Boolean(confirmedPhoneId)} onChange={event => setSelectedPhoneId(event.target.value)} className="w-full rounded-xl border border-white/15 bg-slate-950 px-3 py-2 text-white">
+        <option value="">Choose a number</option>
+        {phoneOptions.map(phone => <option key={phone.id} value={phone.id}>{phone.display_phone_number || phone.id}{phone.verified_name ? ` — ${phone.verified_name}` : ""}</option>)}
+      </select>
+      {!confirmedPhoneId && <button onClick={() => void confirmPhoneSelection()} disabled={connecting || !selectedPhoneId} className="rounded-xl bg-amber-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60">{connecting ? "Confirming with Meta…" : "Confirm this phone number"}</button>}
+      <button onClick={() => void cancelPhoneSelection()} disabled={connecting} className="rounded-xl border border-white/15 px-4 py-2 text-sm text-slate-300 disabled:opacity-60">Cancel setup</button>
+      {confirmedPhoneId && registrationRequired === true && <>
+        <label htmlFor="wa-registration-pin" className="block text-sm font-medium text-slate-200">Choose a six-digit WhatsApp Cloud API two-step verification PIN</label>
+        <input id="wa-registration-pin" type="password" inputMode="numeric" autoComplete="new-password" maxLength={6} value={registrationPin} onChange={event => setRegistrationPin(event.target.value.replace(/\D/g, "").slice(0, 6))} className="w-full rounded-xl border border-white/15 bg-slate-950 px-3 py-2 text-white" />
+        <button onClick={submitRegistrationPin} disabled={connecting || registrationPin.length !== 6} className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60">{connecting ? "Verifying with Meta…" : "Register and finish connection"}</button>
+        <p className="text-xs text-slate-400">This PIN is sent directly to Meta and is not saved by EduCore.</p>
+      </>}
+    </div>}
     {loading ? <div className="py-8 text-sm text-slate-400">Checking WhatsApp status…</div> : connected ? <div className="space-y-5 rounded-3xl border border-emerald-400/20 bg-emerald-400/5 p-6">
       <div className="flex items-center justify-between"><span className="font-semibold text-emerald-300">WhatsApp Connected ✓</span><span className="text-xs text-slate-400">{status?.connectionStatus || "connected"}</span></div>
       <div className="grid gap-2.5 text-sm"><Row label="School WhatsApp Number" value={status?.phoneNumber || "—"} /><Row label="Display Name" value={status?.displayName || "—"} /><Row label="WhatsApp Business Account" value={status?.businessAccountId || "—"} mono /><Row label="Connected" value={fmtDate(status?.connectedAt)} /></div>

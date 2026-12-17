@@ -437,7 +437,8 @@ export default function ReportCardPage(){
           })
         })
 
-        if(res.ok) success++
+        const result = await res.json().catch(() => null)
+        if(res.ok && result?.success === true) success++
         else failed++
 
       }catch{
